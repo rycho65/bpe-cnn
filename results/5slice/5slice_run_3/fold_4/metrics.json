@@ -1,0 +1,12 @@
+{
+  "auroc": 0.8756613756613757,
+  "auprc": 0.8062280296698694,
+  "fold_id": 4,
+  "best_epoch_auroc": 57,
+  "best_auroc_during_training": 0.8756613756613757,
+  "threshold_best_f1": 0.6138690710067749,
+  "best_f1_on_val": 0.7415730332079281,
+  "n_train": 684,
+  "n_val": 171,
+  "target_hw": 275
+}

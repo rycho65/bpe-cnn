@@ -1,0 +1,59 @@
+{
+  "folds": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "fold_ckpts": [
+    "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/paper_results/15slice_run_1/fold_1/best_auroc.ckpt",
+    "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/paper_results/15slice_run_1/fold_2/best_auroc.ckpt",
+    "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/paper_results/15slice_run_1/fold_3/best_auroc.ckpt",
+    "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/paper_results/15slice_run_1/fold_4/best_auroc.ckpt",
+    "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/paper_results/15slice_run_1/fold_5/best_auroc.ckpt"
+  ],
+  "fold_thresholds": [
+    0.44442957639694214,
+    0.5724742412567139,
+    0.4417648911476135,
+    0.41386157274246216,
+    0.4197186529636383
+  ],
+  "mean_threshold": 0.458449786901474,
+  "timestamp": "2026-09-07 01:07:24",
+  "args": {
+    "duke_csv": "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/duke_folds_master_15slice_balanced.csv",
+    "ispy_csv": "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/data15/ispy-2dnpy_15slice/ispy_external_master_15slice.csv",
+    "run_dir": "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/paper_results/15slice_run_1",
+    "target_hw": 275,
+    "lr": 0.0003,
+    "weight_decay": 0.0001,
+    "batch_size": 20,
+    "max_epochs": 60,
+    "patience": 16,
+    "pos_weight": 2.0,
+    "grad_clip": 5.0,
+    "base_ch": 32,
+    "gn_groups": 8,
+    "hidden_dim": 128,
+    "enc_dropout": 0.0,
+    "head_dropout": 0.0,
+    "aug_prob": 0.35,
+    "gamma_min": 0.95,
+    "gamma_max": 1.05,
+    "contrast_min": 0.9,
+    "contrast_max": 1.1,
+    "brightness_delta": 0.02,
+    "noise_std": 0.01,
+    "blur_prob": 0.05,
+    "blur_sigma_min": 0.3,
+    "blur_sigma_max": 0.7,
+    "intensity_scale_min": 0.9,
+    "intensity_scale_max": 1.1,
+    "num_workers": 8,
+    "seed": 1,
+    "device": "cuda",
+    "folds": "1,2,3,4,5"
+  }
+}

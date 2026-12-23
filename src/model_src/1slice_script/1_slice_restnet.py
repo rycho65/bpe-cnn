@@ -1,0 +1,774 @@
+#!/usr/bin/env python3
+"""
+Train Duke 5-fold CV (sequentially) on 3-channel, 1-slice inputs, select best checkpoint
+per fold by val AUROC, sweep threshold for max F1 on Duke val, then run locked external
+inference on ISPY2 per fold and compute ensemble mean probability.
+
+1-SLICE INPUT FORMAT (.npy):
+  shape = (3, 275, 275), or channels-last (275, 275, 3)
+  channel order = one [pre, post, mask] triplet from the 50th-percentile slice.
+
+The slice locations and order are defined by preprocessing. The model only requires
+that all patients use the same anatomical ordering.
+
+IMPORTANT CHANGES vs old script:
+- No norm_dir / no fold-specific ruler. Preprocessing already normalizes per-patient to [0,1].
+- Dataset returns x as (S=1, C=3, H, W) where C=[pre, post, mask] at each slice.
+- Augmentation is applied IDENTICALLY to PRE and POST (and identically across all slices),
+  while masks are left untouched (binary).
+- Encoder stages b1/b2/b3 use pre-activation residual blocks (y = x + F(x))
+  to provide identity paths for forward representations and backward gradients.
+
+Expected CSV columns:
+Duke: path_padded,patient_id,bpe_grade,binary_label,fold_id
+ISPY: path_padded,patient_id,bpe_grade,binary_label,split  (split can be 'external')
+"""
+import argparse
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Tuple, Optional, List
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from sklearn.metrics import roc_auc_score, average_precision_score, f1_score, precision_recall_curve
+
+
+# ----------------------------
+# Utils
+# ----------------------------
+
+def seed_everything(seed: int = 1337):
+    import random
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def safe_makedirs(p: Path):
+    p.mkdir(parents=True, exist_ok=True)
+
+
+N_SLICES = 1
+CHANNELS_PER_SLICE = 3
+N_INPUT_CHANNELS = N_SLICES * CHANNELS_PER_SLICE
+
+
+def ensure_3hw(x: np.ndarray) -> np.ndarray:
+    """
+    Ensure array is shape (3, H, W) float32.
+    Accepts:
+      - (3, H, W)
+      - (H, W, 3)
+    """
+    if x.ndim != 3:
+        raise ValueError(f"Expected 3D array, got shape {x.shape}")
+    if x.shape[0] == N_INPUT_CHANNELS:
+        out = x
+    elif x.shape[-1] == N_INPUT_CHANNELS:
+        out = np.transpose(x, (2, 0, 1))
+    else:
+        raise ValueError(
+            f"Expected {N_INPUT_CHANNELS} channels for {N_SLICES} slices, "
+            f"got shape {x.shape}"
+        )
+    return out.astype(np.float32)
+
+
+def reshape_3_to_1slice_3ch(x3hw: torch.Tensor) -> torch.Tensor:
+    """
+    x3hw: (3,H,W) -> (S=1, C=3, H, W) with C=[pre,post,mask].
+    """
+    if x3hw.shape[0] != N_INPUT_CHANNELS:
+        raise ValueError(f"Expected {N_INPUT_CHANNELS} channels, got {x3hw.shape}")
+    H, W = x3hw.shape[1], x3hw.shape[2]
+    return x3hw.contiguous().view(N_SLICES, CHANNELS_PER_SLICE, H, W)
+
+
+# ----------------------------
+# Paired intensity augmentation
+# ----------------------------
+
+@dataclass
+class AugParams:
+    aug_prob: float
+    gamma_min: float
+    gamma_max: float
+    contrast_min: float
+    contrast_max: float
+    brightness_delta: float
+    noise_std: float
+    blur_prob: float
+    blur_sigma_min: float
+    blur_sigma_max: float
+    intensity_scale_min: float
+    intensity_scale_max: float
+
+
+def _gaussian_blur_chw(x_chw: torch.Tensor, sigma: float) -> torch.Tensor:
+    """
+    x_chw: (C,H,W) float
+    Applies SAME gaussian blur (sigma) to each channel independently using grouped conv.
+    """
+    if sigma <= 0:
+        return x_chw
+
+    C, H, W = x_chw.shape
+    k = max(3, int(6 * sigma) | 1)  # odd, >=3
+    device = x_chw.device
+    grid = torch.arange(k, device=device, dtype=x_chw.dtype) - (k // 2)
+    kernel1d = torch.exp(-(grid ** 2) / (2 * sigma ** 2))
+    kernel1d = kernel1d / kernel1d.sum()
+
+    x = x_chw.unsqueeze(0)  # (1,C,H,W)
+
+    kh = kernel1d.view(1, 1, 1, k).repeat(C, 1, 1, 1)  # (C,1,1,k)
+    x = F.conv2d(x, kh, padding=(0, k // 2), groups=C)
+
+    kv = kernel1d.view(1, 1, k, 1).repeat(C, 1, 1, 1)  # (C,1,k,1)
+    x = F.conv2d(x, kv, padding=(k // 2, 0), groups=C)
+
+    return x.squeeze(0)  # (C,H,W)
+
+
+class PairedIntensityAugment:
+    """
+    Applies ONE set of random intensity transforms per sample, and applies it:
+      - identically to both pre/post maps
+      - never to mask channels
+    """
+    def __init__(self, p: AugParams):
+        self.p = p
+
+    def __call__(self, x_schw: torch.Tensor) -> torch.Tensor:
+        """
+        x_schw: (S=1, C=3, H, W) where C=[pre,post,mask], values in [0,1]
+        returns: same shape, still in [0,1], mask kept binary
+        """
+        if torch.rand(1).item() > self.p.aug_prob:
+            return x_schw
+
+        x = x_schw.clone()
+
+        # Extract all intensity maps: (S,2,H,W) -> (2*S,H,W)
+        prepost = x[:, 0:2, :, :].reshape(2 * x.shape[0], x.shape[2], x.shape[3])
+
+        # --- Sample ONE set of params (applied to ALL intensity maps) ---
+        scale = torch.empty(1).uniform_(self.p.intensity_scale_min, self.p.intensity_scale_max).item()
+        delta = (
+            torch.empty(1).uniform_(-self.p.brightness_delta, self.p.brightness_delta).item()
+            if self.p.brightness_delta > 0 else 0.0
+        )
+        c = torch.empty(1).uniform_(self.p.contrast_min, self.p.contrast_max).item()
+        g = torch.empty(1).uniform_(self.p.gamma_min, self.p.gamma_max).item()
+        do_blur = (torch.rand(1).item() < self.p.blur_prob)
+        sigma = (
+            torch.empty(1).uniform_(self.p.blur_sigma_min, self.p.blur_sigma_max).item()
+            if do_blur else 0.0
+        )
+
+        prepost = prepost * scale
+        prepost = prepost + delta
+
+        mean = prepost.mean()
+        prepost = (prepost - mean) * c + mean
+
+        prepost = torch.clamp(prepost, 0.0, 1.0)
+        prepost = prepost.pow(g)
+
+        if self.p.noise_std > 0:
+            prepost = prepost + torch.randn_like(prepost) * self.p.noise_std
+
+        if do_blur and sigma > 0:
+            prepost = _gaussian_blur_chw(prepost, sigma=sigma)
+
+        prepost = torch.clamp(prepost, 0.0, 1.0)
+
+        x[:, 0:2, :, :] = prepost.view(x.shape[0], 2, x.shape[2], x.shape[3])
+        x[:, 2:3, :, :] = (x[:, 2:3, :, :] > 0.5).float()
+
+        return x
+
+
+# ----------------------------
+# Dataset
+# ----------------------------
+
+class BpeNPYDataset(torch.utils.data.Dataset):
+    """
+    Loads 3ch npy -> returns x as (S=1, C=3, H, W), y as float.
+    Assumes intensities already normalized to [0,1] per patient.
+    """
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        target_hw: Tuple[int, int] = (275, 275),
+        augment: Optional[PairedIntensityAugment] = None
+    ):
+        self.df = df.reset_index(drop=True)
+        self.target_hw = (int(target_hw[0]), int(target_hw[1]))
+        self.augment = augment
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx: int):
+        row = self.df.iloc[idx]
+        path = str(row["path_padded"])
+        y = int(row["binary_label"])
+        pid = str(row.get("patient_id", ""))
+
+        x = np.load(path)                   # expected (3,275,275)
+        x3hw = ensure_3hw(x)                # (3,H,W)
+        x_t = torch.from_numpy(x3hw)         # (3,H,W)
+
+        # Safety: if any file deviates, resize all 3 channels together.
+        if (x_t.shape[1], x_t.shape[2]) != self.target_hw:
+            x_t = x_t.unsqueeze(0)  # (1,3,H,W)
+            x_t = F.interpolate(x_t, size=self.target_hw, mode="bilinear", align_corners=False)
+            x_t = x_t.squeeze(0)    # (3,H,W)
+
+        x_schw = reshape_3_to_1slice_3ch(x_t)  # (1,3,H,W)
+
+        # Keep masks binary even if a safety resize was needed.
+        x_schw[:, 2:3, :, :] = (x_schw[:, 2:3, :, :] > 0.5).float()
+
+        if self.augment is not None:
+            x_schw = self.augment(x_schw)
+
+        return {
+            "x": x_schw,  # (S=1,C=3,H,W)
+            "y": torch.tensor(y, dtype=torch.float32),
+            "patient_id": pid,
+            "path_padded": path,
+        }
+
+
+# ----------------------------
+# Model: per-slice encoder + learned fusion
+# ----------------------------
+
+class ConvGNBlock(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, groups: int = 8, k: int = 3, s: int = 1, p: int = 1):
+        super().__init__()
+        self.conv = nn.Conv2d(in_ch, out_ch, kernel_size=k, stride=s, padding=p, bias=False)
+        g = min(groups, out_ch)
+        while out_ch % g != 0 and g > 1:
+            g -= 1
+        self.gn = nn.GroupNorm(num_groups=g, num_channels=out_ch)
+        self.act = nn.ReLU(inplace=True)
+
+    def forward(self, x):
+        return self.act(self.gn(self.conv(x)))
+
+
+class PreActResidualGNBlock(nn.Module):
+    """
+    Pre-activation residual block with a clean identity shortcut:
+
+        x -------------------------------> (+) -> y
+         -> GN -> ReLU -> Conv -> GN -> ReLU -> Conv ->
+
+    Because the residual branch preserves shape/channels, the shortcut is exactly x.
+    During backpropagation this gives an identity contribution to the block Jacobian:
+        dy/dx = I + dF/dx
+    which helps gradients reach earlier encoder layers.
+    """
+    def __init__(self, channels: int, groups: int = 8):
+        super().__init__()
+
+        g = min(groups, channels)
+        while channels % g != 0 and g > 1:
+            g -= 1
+
+        self.gn1 = nn.GroupNorm(num_groups=g, num_channels=channels)
+        self.act1 = nn.ReLU(inplace=False)
+        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1, bias=False)
+
+        self.gn2 = nn.GroupNorm(num_groups=g, num_channels=channels)
+        self.act2 = nn.ReLU(inplace=False)
+        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = x
+
+        out = self.gn1(x)
+        out = self.act1(out)
+        out = self.conv1(out)
+
+        out = self.gn2(out)
+        out = self.act2(out)
+        out = self.conv2(out)
+
+        # Residual addition: y = x + F(x)
+        return identity + out
+
+
+class SliceEncoder(nn.Module):
+    """
+    Encodes ONE slice's (pre,post,mask) = 3 channels into a feature vector.
+    Includes a 1x1 mixer in front and pre-activation residual blocks at each
+    fixed-resolution stage to improve gradient flow through the deep encoder.
+    """
+    def __init__(self, in_ch: int = 3, base_ch: int = 32, gn_groups: int = 8, dropout: float = 0.0):
+        super().__init__()
+        self.mixer = nn.Conv2d(in_ch, in_ch, kernel_size=1, bias=False)
+
+        self.stem = ConvGNBlock(in_ch, base_ch, groups=gn_groups)
+
+        # Same depth/capacity pattern as before, but each two-convolution stage now
+        # has an identity shortcut instead of being a pure sequential chain.
+        self.b1 = PreActResidualGNBlock(base_ch, groups=gn_groups)
+
+        # Downsampling changes spatial size/channel count, so keep it outside the
+        # identity residual block for this controlled experiment.
+        self.down1 = ConvGNBlock(base_ch, base_ch * 2, groups=gn_groups, s=2)
+        self.b2 = PreActResidualGNBlock(base_ch * 2, groups=gn_groups)
+
+        self.down2 = ConvGNBlock(base_ch * 2, base_ch * 4, groups=gn_groups, s=2)
+        self.b3 = PreActResidualGNBlock(base_ch * 4, groups=gn_groups)
+
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
+        self.out_dim = base_ch * 4
+
+    def forward(self, x_bchw: torch.Tensor) -> torch.Tensor:
+        x = self.mixer(x_bchw)
+        x = self.stem(x)
+        x = self.b1(x)
+        x = self.down1(x)
+        x = self.b2(x)
+        x = self.down2(x)
+        x = self.b3(x)
+        x = self.pool(x).flatten(1)
+        x = self.dropout(x)
+        return x
+
+
+class BpeFusionNet(nn.Module):
+    """
+    x: (B, S=1, C=3, H, W). Encodes each slice (pre/post/mask),
+    mean-fuses the ten latent vectors, then classifies.
+    """
+    def __init__(self, base_ch: int = 32, gn_groups: int = 8, enc_dropout: float = 0.0,
+                 head_dropout: float = 0.25, hidden_dim: int = 128):
+        super().__init__()
+        self.encoder = SliceEncoder(in_ch=3, base_ch=base_ch, gn_groups=gn_groups, dropout=enc_dropout)
+        d = self.encoder.out_dim
+
+        self.head = nn.Sequential(
+            nn.Linear(d, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Dropout(head_dropout),
+            nn.Linear(hidden_dim, 1)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (B,S,3,H,W)
+        B, S, C, H, W = x.shape
+
+        feats = []
+        for s in range(S):
+            xs = x[:, s, :, :, :]   # (B,3,H,W)
+            fs = self.encoder(xs)   # (B,d)
+            feats.append(fs)
+
+        feats_stacked = torch.stack(feats, dim=1)  # (B,S,d)
+
+        # 🔑 MEAN instead of weighted sum
+        fused = feats_stacked.mean(dim=1)          # (B,d)
+
+        logits = self.head(fused).squeeze(1)       # (B,)
+        return logits
+
+
+# ----------------------------
+# Metrics / threshold sweep
+# ----------------------------
+
+@torch.no_grad()
+def run_inference(model: nn.Module, loader, device: torch.device) -> Tuple[np.ndarray, np.ndarray, List[str], List[str]]:
+    model.eval()
+    probs = []
+    ys = []
+    pids = []
+    paths = []
+
+    for batch in loader:
+        x = batch["x"].to(device)  # (B,1,3,H,W)
+        y = batch["y"].cpu().numpy().astype(np.int32)
+        logits = model(x)
+        p = torch.sigmoid(logits).detach().cpu().numpy()
+        probs.append(p)
+        ys.append(y)
+        pids.extend(batch["patient_id"])
+        paths.extend(batch["path_padded"])
+
+    probs = np.concatenate(probs, axis=0)
+    ys = np.concatenate(ys, axis=0)
+    return probs, ys, pids, paths
+
+
+def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray) -> Dict[str, float]:
+    out = {}
+    try:
+        out["auroc"] = float(roc_auc_score(y_true, y_prob))
+    except Exception:
+        out["auroc"] = float("nan")
+    try:
+        out["auprc"] = float(average_precision_score(y_true, y_prob))
+    except Exception:
+        out["auprc"] = float("nan")
+    return out
+
+def bootstrap_ci(y_true, y_prob, n_boot=1000, seed=1337):
+    rng = np.random.RandomState(seed)
+    scores = []
+
+    n = len(y_true)
+
+    for _ in range(n_boot):
+        idx = rng.randint(0, n, n)  # sample with replacement
+        y_t = y_true[idx]
+        y_p = y_prob[idx]
+
+        # skip bad samples (only one class)
+        if len(np.unique(y_t)) < 2:
+            continue
+
+        try:
+            score = roc_auc_score(y_t, y_p)
+            scores.append(score)
+        except:
+            continue
+
+    if len(scores) == 0:
+        return np.nan, np.nan
+
+    lower = np.percentile(scores, 2.5)
+    upper = np.percentile(scores, 97.5)
+
+    return float(lower), float(upper)
+
+
+def best_f1_threshold(y_true: np.ndarray, y_prob: np.ndarray) -> Tuple[float, float]:
+    precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
+    f1s = (2 * precision[:-1] * recall[:-1]) / (precision[:-1] + recall[:-1] + 1e-9)
+    best_idx = int(np.nanargmax(f1s)) if len(f1s) else 0
+    best_t = float(thresholds[best_idx]) if len(thresholds) else 0.5
+    best_f1 = float(f1s[best_idx]) if len(f1s) else float("nan")
+    return best_t, best_f1
+
+
+# ----------------------------
+# Training
+# ----------------------------
+
+def train_one_fold(
+    fold_id: int,
+    duke_df: pd.DataFrame,
+    out_dir: Path,
+    args: argparse.Namespace,
+    device: torch.device
+) -> Dict:
+    safe_makedirs(out_dir)
+
+    train_df = duke_df[duke_df["fold_id"] != fold_id].copy()
+    val_df = duke_df[duke_df["fold_id"] == fold_id].copy()
+
+    aug = PairedIntensityAugment(AugParams(
+        aug_prob=args.aug_prob,
+        gamma_min=args.gamma_min, gamma_max=args.gamma_max,
+        contrast_min=args.contrast_min, contrast_max=args.contrast_max,
+        brightness_delta=args.brightness_delta,
+        noise_std=args.noise_std,
+        blur_prob=args.blur_prob, blur_sigma_min=args.blur_sigma_min, blur_sigma_max=args.blur_sigma_max,
+        intensity_scale_min=args.intensity_scale_min, intensity_scale_max=args.intensity_scale_max
+    )) if args.aug_prob > 0 else None
+
+    train_ds = BpeNPYDataset(train_df, target_hw=(args.target_hw, args.target_hw), augment=aug)
+    val_ds   = BpeNPYDataset(val_df,   target_hw=(args.target_hw, args.target_hw), augment=None)
+
+    train_loader = torch.utils.data.DataLoader(
+        train_ds, batch_size=args.batch_size, shuffle=True,
+        num_workers=args.num_workers, pin_memory=True, drop_last=False
+    )
+    val_loader = torch.utils.data.DataLoader(
+        val_ds, batch_size=args.batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=True, drop_last=False
+    )
+
+    model = BpeFusionNet(
+        base_ch=args.base_ch,
+        gn_groups=args.gn_groups,
+        enc_dropout=args.enc_dropout,
+        head_dropout=args.head_dropout,
+        hidden_dim=args.hidden_dim
+    ).to(device)
+
+    pos_weight = torch.tensor([args.pos_weight], dtype=torch.float32, device=device)
+    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+
+    best_auroc = -1.0
+    best_epoch = -1
+    best_ckpt_path = out_dir / "best_auroc.ckpt"
+
+    no_improve = 0
+    history = []
+
+    for epoch in range(1, args.max_epochs + 1):
+        model.train()
+        t0 = time.time()
+        losses = []
+
+        for batch in train_loader:
+            x = batch["x"].to(device)  # (B,1,3,H,W)
+            y = batch["y"].to(device)  # (B,)
+            optimizer.zero_grad(set_to_none=True)
+            logits = model(x)
+            loss = criterion(logits, y)
+            loss.backward()
+            if args.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            optimizer.step()
+            losses.append(float(loss.detach().cpu().item()))
+
+        y_prob, y_true, _, _ = run_inference(model, val_loader, device)
+        m = compute_metrics(y_true, y_prob)
+        auroc = m["auroc"]
+        avg_loss = float(np.mean(losses)) if losses else float("nan")
+        elapsed = time.time() - t0
+
+        row = {"epoch": epoch, "train_loss": avg_loss, "val_auroc": auroc, "val_auprc": m["auprc"], "sec": elapsed}
+        history.append(row)
+        print(f"[fold {fold_id}] epoch {epoch:03d} loss={avg_loss:.4f} val_AUROC={auroc:.4f} val_AUPRC={m['auprc']:.4f} ({elapsed:.1f}s)")
+
+        improved = (not np.isnan(auroc)) and (auroc > best_auroc + 1e-6)
+        if improved:
+            best_auroc = float(auroc)
+            best_epoch = epoch
+            no_improve = 0
+            torch.save({
+                "model_state": model.state_dict(),
+                "args": vars(args),
+                "fold_id": fold_id,
+                "best_epoch": best_epoch,
+                "best_auroc": best_auroc,
+            }, best_ckpt_path)
+        else:
+            no_improve += 1
+
+        if no_improve >= args.patience:
+            print(f"[fold {fold_id}] Early stop at epoch {epoch} (no AUROC improve for {args.patience}). Best epoch={best_epoch}, AUROC={best_auroc:.4f}")
+            break
+
+    ckpt = torch.load(best_ckpt_path, map_location=device)
+    model.load_state_dict(ckpt["model_state"])
+
+    y_prob, y_true, pids, paths = run_inference(model, val_loader, device)
+    t_best, f1_best = best_f1_threshold(y_true, y_prob)
+    y_pred = (y_prob >= t_best).astype(np.int32)
+
+    val_out = pd.DataFrame({
+        "path_padded": paths,
+        "patient_id": pids,
+        "y_true": y_true.astype(int),
+        "y_prob": y_prob.astype(float),
+        "y_pred": y_pred.astype(int),
+        "fold_id": fold_id,
+        "threshold_best_f1": t_best,
+    })
+    val_out.to_csv(out_dir / "duke_val_preds.csv", index=False)
+
+    metrics = compute_metrics(y_true, y_prob)
+    metrics.update({
+        "fold_id": fold_id,
+        "best_epoch_auroc": best_epoch,
+        "best_auroc_during_training": best_auroc,
+        "threshold_best_f1": t_best,
+        "best_f1_on_val": f1_best,
+        "n_train": int(len(train_df)),
+        "n_val": int(len(val_df)),
+        "target_hw": int(args.target_hw),
+    })
+    with open(out_dir / "metrics.json", "w") as f:
+        json.dump(metrics, f, indent=2)
+
+    pd.DataFrame(history).to_csv(out_dir / "train_history.csv", index=False)
+    return metrics
+
+
+# ----------------------------
+# Main orchestration
+# ----------------------------
+
+def main():
+    ap = argparse.ArgumentParser()
+
+    ap.add_argument("--duke_csv", type=str, required=True)
+    ap.add_argument("--ispy_csv", type=str, required=True)
+    ap.add_argument("--run_dir", type=str, required=True)
+
+    ap.add_argument("--target_hw", type=int, default=275)
+
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--weight_decay", type=float, default=1e-4)
+    ap.add_argument("--batch_size", type=int, default=20)
+    ap.add_argument("--max_epochs", type=int, default=50)
+    ap.add_argument("--patience", type=int, default=10)
+    ap.add_argument("--pos_weight", type=float, default=1.5)
+    ap.add_argument("--grad_clip", type=float, default=1.0)
+
+    ap.add_argument("--base_ch", type=int, default=32)
+    ap.add_argument("--gn_groups", type=int, default=8)
+    ap.add_argument("--hidden_dim", type=int, default=128)
+    ap.add_argument("--enc_dropout", type=float, default=0.0)
+    ap.add_argument("--head_dropout", type=float, default=0.25)
+
+    ap.add_argument("--aug_prob", type=float, default=0.9)
+    ap.add_argument("--gamma_min", type=float, default=0.7)
+    ap.add_argument("--gamma_max", type=float, default=1.5)
+    ap.add_argument("--contrast_min", type=float, default=0.8)
+    ap.add_argument("--contrast_max", type=float, default=1.2)
+    ap.add_argument("--brightness_delta", type=float, default=0.05)
+    ap.add_argument("--noise_std", type=float, default=0.02)
+    ap.add_argument("--blur_prob", type=float, default=0.10)
+    ap.add_argument("--blur_sigma_min", type=float, default=0.3)
+    ap.add_argument("--blur_sigma_max", type=float, default=1.0)
+    ap.add_argument("--intensity_scale_min", type=float, default=0.8)
+    ap.add_argument("--intensity_scale_max", type=float, default=1.2)
+
+    ap.add_argument("--num_workers", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=1337)
+    ap.add_argument("--device", type=str, default="cuda")
+
+    ap.add_argument("--folds", type=str, default="1,2,3,4,5")
+
+    args = ap.parse_args()
+
+    seed_everything(args.seed)
+    device = torch.device(args.device if (torch.cuda.is_available() and args.device != "cpu") else "cpu")
+
+    run_dir = Path(args.run_dir)
+    safe_makedirs(run_dir)
+
+    duke_df = pd.read_csv(args.duke_csv)
+    ispy_df = pd.read_csv(args.ispy_csv)
+
+    if "fold_id" in duke_df.columns:
+        duke_df["fold_id"] = duke_df["fold_id"].astype(int)
+    duke_df["binary_label"] = duke_df["binary_label"].astype(int)
+    ispy_df["binary_label"] = ispy_df["binary_label"].astype(int)
+
+    folds = [int(x.strip()) for x in args.folds.split(",") if x.strip()]
+
+    fold_metrics = []
+    fold_thresholds = []
+    fold_ckpts = []
+
+    for fold_id in folds:
+        print(f"\n===== TRAIN FOLD {fold_id} =====")
+        out_dir = run_dir / f"fold_{fold_id}"
+        m = train_one_fold(fold_id, duke_df, out_dir, args, device)
+        fold_metrics.append(m)
+        fold_thresholds.append(float(m["threshold_best_f1"]))
+        fold_ckpts.append(str(out_dir / "best_auroc.ckpt"))
+
+    cv_summary = {
+        "folds": folds,
+        "fold_ckpts": fold_ckpts,
+        "fold_thresholds": fold_thresholds,
+        "mean_threshold": float(np.mean(fold_thresholds)) if fold_thresholds else 0.5,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "args": vars(args),
+    }
+    with open(run_dir / "cv_summary.json", "w") as f:
+        json.dump(cv_summary, f, indent=2)
+    pd.DataFrame(fold_metrics).to_csv(run_dir / "cv_metrics.csv", index=False)
+
+    print("\n===== EXTERNAL ISPY INFERENCE (PER FOLD) =====")
+    ext_dir = run_dir / "ispy_external"
+    safe_makedirs(ext_dir)
+
+    ispy_preds = []
+    for fold_id in folds:
+        ds = BpeNPYDataset(ispy_df, target_hw=(args.target_hw, args.target_hw), augment=None)
+        loader = torch.utils.data.DataLoader(
+            ds, batch_size=args.batch_size, shuffle=False,
+            num_workers=args.num_workers, pin_memory=True, drop_last=False
+        )
+
+        model = BpeFusionNet(
+            base_ch=args.base_ch,
+            gn_groups=args.gn_groups,
+            enc_dropout=args.enc_dropout,
+            head_dropout=args.head_dropout,
+            hidden_dim=args.hidden_dim
+        ).to(device)
+
+        ckpt_path = run_dir / f"fold_{fold_id}" / "best_auroc.ckpt"
+        ckpt = torch.load(ckpt_path, map_location=device)
+        model.load_state_dict(ckpt["model_state"])
+
+        y_prob, y_true, pids, paths = run_inference(model, loader, device)
+
+        df_out = pd.DataFrame({
+            "path_padded": paths,
+            "patient_id": pids,
+            "y_true": y_true.astype(int),
+            f"y_prob_fold{fold_id}": y_prob.astype(float),
+        })
+        out_csv = ext_dir / f"ispy_fold_{fold_id}_preds.csv"
+        df_out.to_csv(out_csv, index=False)
+        ispy_preds.append(df_out)
+
+    merged = ispy_preds[0]
+    for dfp in ispy_preds[1:]:
+        merged = merged.merge(dfp, on=["path_padded", "patient_id", "y_true"], how="inner")
+
+    prob_cols = [c for c in merged.columns if c.startswith("y_prob_fold")]
+    merged["y_prob_ens"] = merged[prob_cols].mean(axis=1)
+
+    t_ens = float(np.mean(fold_thresholds)) if fold_thresholds else 0.5
+    merged["threshold_ens"] = t_ens
+    merged["y_pred_ens"] = (merged["y_prob_ens"].values >= t_ens).astype(int)
+
+    y_true = merged["y_true"].values.astype(int)
+    y_prob = merged["y_prob_ens"].values.astype(float)
+    ext_metrics = compute_metrics(y_true, y_prob)
+
+    ci_low, ci_high = bootstrap_ci(y_true, y_prob)
+
+    ext_metrics["auroc_ci_low"] = ci_low
+    ext_metrics["auroc_ci_high"] = ci_high
+
+    print(f"External AUROC: {ext_metrics['auroc']:.4f} "
+      f"(95% CI: {ci_low:.4f} - {ci_high:.4f})")
+
+
+    ext_metrics["threshold_ens"] = t_ens
+    try:
+        ext_metrics["f1_at_threshold_ens"] = float(f1_score(y_true, (y_prob >= t_ens).astype(int)))
+    except Exception:
+        ext_metrics["f1_at_threshold_ens"] = float("nan")
+
+    merged.to_csv(ext_dir / "ispy_ensemble_preds.csv", index=False)
+    with open(ext_dir / "ispy_external_metrics.json", "w") as f:
+        json.dump(ext_metrics, f, indent=2)
+
+    print("\n===== DONE =====")
+    print("CV summary:", run_dir / "cv_summary.json")
+    print("ISPY ensemble preds:", ext_dir / "ispy_ensemble_preds.csv")
+    print("ISPY external metrics:", ext_dir / "ispy_external_metrics.json")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,63 @@
+{
+  "folds": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "fold_ckpts": [
+    "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/3d_results/marked_patience/fold_1/best_auroc.ckpt",
+    "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/3d_results/marked_patience/fold_2/best_auroc.ckpt",
+    "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/3d_results/marked_patience/fold_3/best_auroc.ckpt",
+    "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/3d_results/marked_patience/fold_4/best_auroc.ckpt",
+    "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/3d_results/marked_patience/fold_5/best_auroc.ckpt"
+  ],
+  "fold_thresholds": [
+    0.13206614553928375,
+    0.2030746340751648,
+    0.5926666259765625,
+    0.28616926074028015,
+    0.16885694861412048
+  ],
+  "mean_threshold": 0.27656672298908236,
+  "timestamp": "2026-09-29 01:37:58",
+  "args": {
+    "duke_csv": "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/data/one_more_try/duke_3d_grades123_vs4.csv",
+    "ispy_csv": "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/data/one_more_try/ispy_3d_grades123_vs4.csv",
+    "run_dir": "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/3d_results/marked_patience",
+    "stem_stride": 2,
+    "target_hw": 275,
+    "target_z": 0,
+    "lr": 3e-05,
+    "weight_decay": 0.0001,
+    "batch_size": 8,
+    "max_epochs": 80,
+    "min_epochs": 0,
+    "patience": 20,
+    "pos_weight": 2.0,
+    "grad_clip": 5.0,
+    "base_ch": 32,
+    "gn_groups": 8,
+    "hidden_dim": 128,
+    "enc_dropout": 0.0,
+    "head_dropout": 0.0,
+    "aug_prob": 0.35,
+    "gamma_min": 0.95,
+    "gamma_max": 1.05,
+    "contrast_min": 0.9,
+    "contrast_max": 1.1,
+    "brightness_delta": 0.02,
+    "noise_std": 0.01,
+    "blur_prob": 0.05,
+    "blur_sigma_min": 0.3,
+    "blur_sigma_max": 0.7,
+    "intensity_scale_min": 0.9,
+    "intensity_scale_max": 1.1,
+    "num_workers": 8,
+    "seed": 10,
+    "device": "cuda",
+    "folds": "1,2,3,4,5",
+    "precision": "bf16-mixed"
+  }
+}
