@@ -27,9 +27,10 @@ The old 10-slice scripts are used as the source of truth for:
      array axis 2, implemented as np.rot90(..., k=-1, axes=(0,1)).
 
   3. Select the CONTRALATERAL breast using the same historical half-volume mapping:
-       named L side -> lower-X half
-       named R side -> upper-X half
-     Because metadata names the tumor/disease side, the opposite half is retained.
+       right breast -> lower-X half
+       left breast  -> upper-X half
+     Because metadata names the tumor/disease side, the opposite breast is retained
+     (tumor L -> lower-X half, tumor R -> upper-X half).
 
   4. Use the contralateral breast mask to find the FIRST and LAST Z slices that
      contain valid breast pixels. Crop PRE/POST/MASK to that inclusive Z span.
@@ -425,11 +426,12 @@ def build_patient_paths(patient_id: str, cfg: DatasetConfig) -> Tuple[Path, Path
 
 def select_contralateral_breast(mask_binary: np.ndarray, tumor_side: str) -> Tuple[np.ndarray, int, str]:
     """
-    Historical half-volume mapping from supplied scripts:
-      named L -> lower-X half
-      named R -> upper-X half
+    Anatomical half-volume mapping:
+      right breast -> lower-X half
+      left breast  -> upper-X half
 
-    Metadata names the tumor side, so we retain the opposite half.
+    Metadata names the tumor side, so we retain the opposite breast. This keeps
+    the same half as the sparse-slice scripts (tumor L -> lower-X half).
     """
     side = normalize_side(tumor_side)
     if side not in ("L", "R"):
@@ -440,9 +442,9 @@ def select_contralateral_breast(mask_binary: np.ndarray, tumor_side: str) -> Tup
 
     selector = np.zeros_like(mask_binary, dtype=bool)
     if selected_side == "L":
-        selector[:x_mid, :, :] = True
-    else:
         selector[x_mid:, :, :] = True
+    else:
+        selector[:x_mid, :, :] = True
 
     return mask_binary & selector, x_mid, selected_side
 
