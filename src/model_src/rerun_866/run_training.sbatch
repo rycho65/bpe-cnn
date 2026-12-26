@@ -18,6 +18,9 @@
 #
 # If a job runs out of time, submit the same line again. Finished folds are kept.
 #
+# Faster: run the 5 folds as 5 jobs, one GPU each. The last to finish does I-SPY2.
+#   for FOLD in 1 2 3 4 5; do sbatch --export=ALL,FOLDS=$FOLD run_training.sbatch 3d 1 12v34; done
+#
 # Optional extras go in --export. RUN_NAME keeps a test out of the real folder:
 #   sbatch --export=ALL,LEARNING_RATE=1e-4,FOLDS=1,RUN_NAME=3d_lr1e-4 run_training.sbatch 3d 1 12v34
 #   sbatch --export=ALL,BREAST_ONLY=yes,RUN_NAME=5slice_breast_only run_training.sbatch 5slice 1 12v34

@@ -27,6 +27,9 @@ Step 5. After all 5 folds, all 5 models score every I-SPY2 patient. Average
 If the job runs out of time, submit the same command again. Finished folds are
 kept and skipped. An unfinished fold starts over.
 
+The folds can also run as 5 separate jobs at the same time, one GPU each (see
+run_training.sbatch). Whichever job finishes last does Step 5.
+
 What is saved in the output folder:
     settings.json                      every setting used
     patient_groups.csv                 who was in which group, for each fold
@@ -41,6 +44,9 @@ What is saved in the output folder:
 
 FUNCTION DICTIONARY
 ===================
+write_file_safely(path, text)
+    Purpose: save a file that other jobs may be reading at the same moment.
+
 load_patient_tables(settings)
     Purpose: read the CSVs and check them.
     Output:  (duke_table, ispy_table).
@@ -134,6 +140,7 @@ VolumeModel
 """
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -210,6 +217,18 @@ class BreastDataset(torch.utils.data.Dataset):
 
         label = torch.tensor(patient["binary_label"], dtype=torch.float32)
         return image, label
+
+
+def write_file_safely(path, text):
+    """
+    Purpose: save a file that other jobs may be reading at the same moment.
+    How:     write a temporary file, then rename it. os.replace() (Python
+             standard library) swaps the name in one step, so another job sees
+             the old file or the new one, never a half-written one.
+    """
+    temporary_path = Path(f"{path}.{os.getpid()}.{os.uname().nodename}.tmp")
+    temporary_path.write_text(text)
+    os.replace(temporary_path, path)
 
 
 def load_patient_tables(settings):
@@ -617,7 +636,7 @@ def train_one_fold(fold, duke_table, settings, device):
         predictions.to_csv(fold_folder / f"duke_{group_name}_predictions.csv", index=False)
 
     # Written last. main() uses this file to know that the fold is finished.
-    (fold_folder / "results.json").write_text(json.dumps(results, indent=2))
+    write_file_safely(fold_folder / "results.json", json.dumps(results, indent=2))
     print(f"Fold {fold} TEST AUROC {results['auroc']:.4f}  (picking AUROC {best_auroc:.4f}, "
           f"best epoch {best_epoch})", flush=True)
 
@@ -705,7 +724,7 @@ def main():
     settings_file = output_folder / "settings.json"
     if settings_file.exists() and json.loads(settings_file.read_text()) != all_settings:
         raise SystemExit(f"{output_folder} already holds a run with different settings. Use another folder.")
-    settings_file.write_text(json.dumps(all_settings, indent=2))
+    write_file_safely(settings_file, json.dumps(all_settings, indent=2))
 
     # Step 2 is repeated inside train_one_fold(). Here it is only written down.
     group_rows = []
@@ -713,7 +732,7 @@ def main():
         for group_name, table in zip(("training", "picking", "test"), split_into_groups(duke_table, fold)):
             for patient_id in table["patient_id"]:
                 group_rows.append({"fold": fold, "patient_id": patient_id, "group": group_name})
-    pd.DataFrame(group_rows).to_csv(output_folder / "patient_groups.csv", index=False)
+    write_file_safely(output_folder / "patient_groups.csv", pd.DataFrame(group_rows).to_csv(index=False))
 
     # Steps 2-4. Train each fold, skipping any that already finished.
     for fold in [int(number) for number in settings.folds.split(",")]:
