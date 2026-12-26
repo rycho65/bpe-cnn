@@ -18,7 +18,7 @@ set -euo pipefail
 
 # The two .py files and patient_list.csv must be in this folder.
 CODE_FOLDER="/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/rerun_866"
-OUTPUT_FOLDER="/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/data/rerun_866"
+OUTPUT_FOLDER="/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/data/rerun_866"
 
 # First word after the script name, or 0 (everyone) if there is none.
 TEST_PATIENTS="${1:-0}"
