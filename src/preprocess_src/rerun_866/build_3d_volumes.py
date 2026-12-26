@@ -18,7 +18,8 @@ Step 3. BUILD, for each patient:
           c. Keep only the breast OPPOSITE the recorded tumor side.
           d. Crop a box around that whole breast, plus a small margin.
           e. Scale brightness to 0-1, using ONE min and ONE max taken from
-             pre and post together over the whole box.
+             pre and post together, INSIDE THE BREAST ONLY. The rest of the
+             box stays visible, but is capped to the 0-1 range.
           f. Pad with zeros to 275 x 275 x depth. No stretching.
           g. Save as (3, 275, 275, depth). Channels are pre, post, mask.
 Step 4. Save a log. If any patient failed, exit with an error, so patients
@@ -394,12 +395,18 @@ def build_one_patient(patient, target_depth, output_folder):
 
         # e. One min and one max for pre AND post. Scaling them separately
         #    would erase the brightness change that BPE is based on.
-        darkest = float(min(pre_crop.min(), post_crop.min()))
-        brightest = float(max(pre_crop.max(), post_crop.max()))
+        #    Only breast voxels set the scale, so a bright vessel or the heart
+        #    elsewhere in the box cannot squash the breast into a darker range.
+        #    pre_crop[inside_breast] picks out the voxels where the mask is True.
+        inside_breast = breast_mask[crop]
+        darkest = float(min(pre_crop[inside_breast].min(), post_crop[inside_breast].min()))
+        brightest = float(max(pre_crop[inside_breast].max(), post_crop[inside_breast].max()))
         if not np.isfinite([darkest, brightest]).all() or brightest <= darkest:
             raise ValueError(f"Bad brightness range: {darkest} to {brightest}")
-        pre_scaled = (pre_crop - darkest) / (brightest - darkest)
-        post_scaled = (post_crop - darkest) / (brightest - darkest)
+        # np.clip() caps voxels OUTSIDE the breast that fall below 0 or above 1.
+        # Breast voxels are already within 0-1, so they are never changed.
+        pre_scaled = np.clip((pre_crop - darkest) / (brightest - darkest), 0, 1)
+        post_scaled = np.clip((post_crop - darkest) / (brightest - darkest), 0, 1)
 
         # f. Pad AFTER scaling, so padding is exactly 0 and does not affect it.
         target_shape = (IMAGE_SIZE, IMAGE_SIZE, target_depth)
