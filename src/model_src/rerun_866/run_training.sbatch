@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=bpe_866
-#SBATCH --output=logs/%x_%j.out
-#SBATCH --error=logs/%x_%j.err
+#SBATCH --output=/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/logs/%x_%j.out
+#SBATCH --error=/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/logs/%x_%j.err
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
@@ -9,8 +9,8 @@
 #SBATCH --time=24:00:00
 
 # Trains one model with one seed: 5 Duke folds, then the I-SPY2 test.
-# Activate your Python environment first, and run "mkdir -p logs" once in the
-# folder you submit from. Without that folder the job dies with no message.
+# Activate your Python environment first. The logs folder above must already
+# exist, or the job dies with no message.
 #
 #   sbatch run_training.sbatch MODEL SEED TASK
 #   sbatch run_training.sbatch 5slice 1 12v34     (main task)

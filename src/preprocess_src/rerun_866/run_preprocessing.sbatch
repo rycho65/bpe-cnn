@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=build_866
-#SBATCH --output=%x_%j.out
-#SBATCH --error=%x_%j.err
+#SBATCH --output=/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/logs/%x_%j.out
+#SBATCH --error=/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/logs/%x_%j.err
 #SBATCH --partition=normal
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
