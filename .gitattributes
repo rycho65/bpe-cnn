@@ -1,0 +1,2 @@
+# Slurm refuses job files with Windows line endings.
+*.sbatch text eol=lf
