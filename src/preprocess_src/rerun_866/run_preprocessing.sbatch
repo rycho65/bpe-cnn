@@ -16,9 +16,15 @@
 # Stop at the first error, so slices are never cut from unfinished 3D files.
 set -euo pipefail
 
-# The two .py files and patient_list.csv must be in this folder.
-CODE_FOLDER="/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/rerun_866"
-OUTPUT_FOLDER="/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/data/rerun_866"
+# Root of the repo. Every project path below is built from this.
+PROJECT_ROOT="/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root"
+
+# Where the two .py files live.
+CODE_FOLDER="$PROJECT_ROOT/src/preprocess_src/rerun_866"
+# The patient list is kept with the other CSVs, not next to the code.
+PATIENT_LIST="$PROJECT_ROOT/data_csv/rerun_866/patient_list.csv"
+# Generated .npy files and training CSVs (gitignored).
+OUTPUT_FOLDER="$PROJECT_ROOT/data/rerun_866"
 
 # First word after the script name, or 0 (everyone) if there is none.
 TEST_PATIENTS="${1:-0}"
@@ -31,13 +37,13 @@ fi
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
 python -u "$CODE_FOLDER/build_3d_volumes.py" \
-    --patient_list "$CODE_FOLDER/patient_list.csv" \
+    --patient_list "$PATIENT_LIST" \
     --output_folder "$OUTPUT_FOLDER" \
     --workers "$SLURM_CPUS_PER_TASK" \
     --test_patients "$TEST_PATIENTS"
 
 python -u "$CODE_FOLDER/cut_slices_from_3d.py" \
-    --patient_list "$CODE_FOLDER/patient_list.csv" \
+    --patient_list "$PATIENT_LIST" \
     --data_folder "$OUTPUT_FOLDER" \
     --workers "$SLURM_CPUS_PER_TASK" \
     --test_patients "$TEST_PATIENTS"

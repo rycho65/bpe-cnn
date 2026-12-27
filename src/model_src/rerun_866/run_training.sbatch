@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=bpe_866
+#SBATCH --job-name=5slice_2+3
 #SBATCH --output=/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/logs/%x_%j.out
 #SBATCH --error=/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/logs/%x_%j.err
 #SBATCH --partition=gpu
@@ -51,7 +51,7 @@ else
 fi
 
 FOLDS="${FOLDS:-1,2,3,4,5}"
-OUTPUT_FOLDER="$PROJECT/outputs/rerun_866/$TASK/${RUN_NAME:-$MODEL}/seed_$SEED"
+OUTPUT_FOLDER="$PROJECT/results/rerun_866/$TASK/${RUN_NAME:-$MODEL}/seed_$SEED"
 
 EXTRA_OPTION=""
 if [[ "${BREAST_ONLY:-no}" == "yes" ]]; then
