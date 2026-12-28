@@ -60,9 +60,14 @@ blur_image(image, sigma, axes)
     Input:   tensor (channels, depth, X, Y).
     Output:  tensor of the same shape.
 
-augment_brightness(image, is_volume)
-    Purpose: small random changes, for TRAINING patients only.
+move_breast(image)
+    Purpose: randomly shift, rotate and zoom. Only used with --strong_augment.
     Input:   tensor (3, depth, X, Y).
+    Output:  tensor of the same shape. Pre, post and mask move together.
+
+augment_brightness(image, is_volume, strong)
+    Purpose: random brightness changes, for TRAINING patients only.
+    Input:   tensor (3, depth, X, Y); strong - use the wider settings.
     Output:  tensor of the same shape. The mask is not changed.
 
 make_loader(table, settings, is_training)
@@ -111,7 +116,7 @@ CLASS DICTIONARY
 ================
 BreastDataset
     Represents: a list of patients that PyTorch can load one at a time.
-    Fields:     table, is_volume, is_training.
+    Fields:     table, is_volume, is_training, strong_augment.
     Why:        PyTorch's DataLoader needs an object with __len__ and
                 __getitem__, so several CPU workers can load files at once.
 
@@ -178,6 +183,15 @@ NOISE_SIZE = 0.01
 BLUR_CHANCE = 0.05
 BLUR_RANGE = (0.3, 0.7)
 
+# Used instead with --strong_augment, to make patients harder to memorize.
+# Typical Duke breasts range from about half to twice the median brightness, so
+# the brightness range copies that. I-SPY2 was not used to choose these numbers.
+STRONG_AUGMENT_CHANCE = 0.8
+STRONG_SCALE_RANGE = (0.5, 2.0)
+MAX_SHIFT_PIXELS = 10
+MAX_ROTATION_DEGREES = 10
+ZOOM_RANGE = (0.9, 1.1)
+
 
 # =============================================================================
 # DATA
@@ -188,10 +202,11 @@ class BreastDataset(torch.utils.data.Dataset):
     Channels are pre, post, mask. For slice models, depth = number of slices.
     Using one shape for both means flipping and augmentation are shared code.
     """
-    def __init__(self, table, is_volume, is_training):
+    def __init__(self, table, is_volume, is_training, strong_augment):
         self.table = table.reset_index(drop=True)
         self.is_volume = is_volume
         self.is_training = is_training
+        self.strong_augment = strong_augment
 
     def __len__(self):
         return len(self.table)
@@ -217,8 +232,10 @@ class BreastDataset(torch.utils.data.Dataset):
         if patient["breast_used"] == "L":
             image = torch.flip(image, dims=[-2])
 
+        if self.is_training and self.strong_augment:
+            image = move_breast(image)
         if self.is_training:
-            image = augment_brightness(image, self.is_volume)
+            image = augment_brightness(image, self.is_volume, self.strong_augment)
 
         label = torch.tensor(patient["binary_label"], dtype=torch.float32)
         return image, label
@@ -306,23 +323,68 @@ def blur_image(image, sigma, axes):
     return blurred.squeeze(0)
 
 
-def augment_brightness(image, is_volume):
+def move_breast(image):
     """
-    Purpose: small random changes, for TRAINING patients only.
+    Purpose: randomly shift, rotate and zoom, so no patient looks identical twice.
     Input:   image - (3, depth, X, Y), values 0-1.
+    Output:  tensor of the same shape. The mask is still only 0 or 1.
+    How:     pick one random movement and apply it to pre, post, mask and every
+             slice, so they stay lined up. There is no left-right flip, because
+             all breasts were already turned to face the same way.
+    Concept: affine_grid() and grid_sample() are from PyTorch. The first works
+             out which old position each new pixel comes from. The second reads
+             the image there, blending the 4 nearest pixels.
+    """
+    if torch.rand(1).item() > STRONG_AUGMENT_CHANCE:
+        return image
+
+    # uniform_(-1, 1) gives random numbers from -1 to 1.
+    angle = torch.empty(1).uniform_(-1, 1) * np.deg2rad(MAX_ROTATION_DEGREES)
+    zoom = torch.empty(1).uniform_(*ZOOM_RANGE)
+    # affine_grid() measures the image from -1 to 1, so its full width is 2.
+    shift = torch.empty(2).uniform_(-1, 1) * MAX_SHIFT_PIXELS * 2 / image.shape[-1]
+
+    # The 2x3 matrix holds the rotation and zoom, then the shift. It goes from
+    # NEW positions back to OLD ones, so dividing by zoom makes the breast bigger.
+    cosine, sine = torch.cos(angle) / zoom, torch.sin(angle) / zoom
+    movement = torch.stack([torch.cat([cosine, -sine, shift[0:1]]),
+                            torch.cat([sine, cosine, shift[1:2]])])
+
+    # grid_sample() wants (batch, channels, X, Y), so treat depth as the batch.
+    slices = image.transpose(0, 1)
+    # expand() reuses the same movement for every slice without copying it.
+    grid = F.affine_grid(movement.expand(len(slices), 2, 3), slices.shape, align_corners=False)
+    # Anything that moves in from outside the image is 0, like the padding.
+    moved = F.grid_sample(slices, grid, mode="bilinear", align_corners=False).transpose(0, 1)
+
+    # Blending gives the mask edge values between 0 and 1. Make it 0 or 1 again.
+    return torch.cat([moved[0:2], (moved[2:3] > 0.5).float()])
+
+
+def augment_brightness(image, is_volume, strong):
+    """
+    Purpose: random brightness changes, for TRAINING patients only.
+    Input:   image - (3, depth, X, Y), values 0-1; strong - use the wider range.
     Output:  tensor of the same shape, values still 0-1.
     How:     pre and post always get the SAME scale, gamma and blur.
              Slices are blurred in X and Y. 3D is also blurred in Z.
     """
-    if torch.rand(1).item() > AUGMENT_CHANCE:
+    if torch.rand(1).item() > (STRONG_AUGMENT_CHANCE if strong else AUGMENT_CHANCE):
         return image
 
     pre_and_post = image[0:2]
+    noise_size = NOISE_SIZE
     # uniform_() fills a tensor with a random number from the given range.
-    scale = torch.empty(1).uniform_(*SCALE_RANGE).item()
+    if strong:
+        # Pick on a log scale, so halving and doubling are equally likely.
+        scale = float(np.exp(torch.empty(1).uniform_(*np.log(STRONG_SCALE_RANGE)).item()))
+        # Darker images get less noise, or it would bury the enhancement.
+        noise_size = NOISE_SIZE * min(scale, 1)
+    else:
+        scale = torch.empty(1).uniform_(*SCALE_RANGE).item()
     gamma = torch.empty(1).uniform_(*GAMMA_RANGE).item()
     pre_and_post = (pre_and_post * scale).clamp(0, 1) ** gamma
-    pre_and_post = pre_and_post + torch.randn_like(pre_and_post) * NOISE_SIZE
+    pre_and_post = pre_and_post + torch.randn_like(pre_and_post) * noise_size
 
     if torch.rand(1).item() < BLUR_CHANCE:
         sigma = torch.empty(1).uniform_(*BLUR_RANGE).item()
@@ -341,7 +403,7 @@ def make_loader(table, settings, is_training):
     Concept: num_workers starts extra processes that load files in advance.
              pin_memory speeds up copying from normal memory to the GPU.
     """
-    dataset = BreastDataset(table, settings.model == "3d", is_training)
+    dataset = BreastDataset(table, settings.model == "3d", is_training, settings.strong_augment)
 
     # With --final_norm, the model compares patients within a batch, so it
     # crashes on a batch of 1. That happens when dividing the patients into
@@ -725,6 +787,8 @@ def main():
     parser.add_argument("--breast_only_average", action="store_true")
     parser.add_argument("--final_norm", action="store_true",
                         help="compare patients within a batch (BatchNorm) before the classifier")
+    parser.add_argument("--strong_augment", action="store_true",
+                        help="wider brightness changes, plus random shift, rotation and zoom")
     parser.add_argument("--workers", type=int, default=8)
     settings = parser.parse_args()
 
@@ -750,10 +814,19 @@ def main():
         "blur_chance": BLUR_CHANCE, "blur_range": list(BLUR_RANGE), "precision": "bf16",
         "left_breasts_mirrored": True,
     })
-    # Runs made before --final_norm existed do not list it. Leave it out when it
-    # is off, so those runs can still be resumed.
+    # Runs made before these two options existed do not list them. Leave them
+    # out when they are off, so those runs can still be resumed.
     if not settings.final_norm:
         del all_settings["final_norm"]
+    if settings.strong_augment:
+        # These replace the normal augment_chance and scale_range.
+        all_settings.update({
+            "augment_chance": STRONG_AUGMENT_CHANCE, "scale_range": list(STRONG_SCALE_RANGE),
+            "max_shift_pixels": MAX_SHIFT_PIXELS, "max_rotation_degrees": MAX_ROTATION_DEGREES,
+            "zoom_range": list(ZOOM_RANGE),
+        })
+    else:
+        del all_settings["strong_augment"]
     settings_file = output_folder / "settings.json"
     if settings_file.exists() and json.loads(settings_file.read_text()) != all_settings:
         raise SystemExit(f"{output_folder} already holds a run with different settings. Use another folder.")

@@ -25,6 +25,7 @@
 #   sbatch --export=ALL,LEARNING_RATE=1e-4,FOLDS=1,RUN_NAME=3d_lr1e-4 run_training.sbatch 3d 1 12v34
 #   sbatch --export=ALL,BREAST_ONLY=yes,RUN_NAME=5slice_breast_only run_training.sbatch 5slice 1 12v34
 #   sbatch --export=ALL,BREAST_ONLY=yes,FINAL_NORM=yes,RUN_NAME=5slice_breast_only_norm run_training.sbatch 5slice 1 12v34
+#   sbatch --export=ALL,BREAST_ONLY=yes,STRONG_AUGMENT=yes,RUN_NAME=5slice_breast_only_augment run_training.sbatch 5slice 1 12v34
 
 set -euo pipefail
 
@@ -61,6 +62,10 @@ fi
 # BatchNorm in front of the classifier, so patients are compared to each other.
 if [[ "${FINAL_NORM:-no}" == "yes" ]]; then
     EXTRA_OPTION="$EXTRA_OPTION --final_norm"
+fi
+# Wider brightness changes, plus random shift, rotation and zoom.
+if [[ "${STRONG_AUGMENT:-no}" == "yes" ]]; then
+    EXTRA_OPTION="$EXTRA_OPTION --strong_augment"
 fi
 
 echo "$MODEL | seed $SEED | $TASK | batch $BATCH_SIZE | learning rate $LEARNING_RATE | folds $FOLDS | extras:${EXTRA_OPTION:- none}"
