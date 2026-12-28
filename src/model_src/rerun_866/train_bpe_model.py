@@ -73,6 +73,11 @@ average_features(features, mask, breast_only)
     Purpose: turn a feature map into one number per channel.
     Output:  tensor (batch, channels).
 
+build_classifier(final_norm)
+    Purpose: the last layers, which turn 128 numbers into one score.
+    Input:   final_norm - put the 128 numbers on a common scale first.
+    Output:  nn.Sequential.
+
 build_model(settings)
     Output:  SliceModel or VolumeModel.
 
@@ -337,8 +342,15 @@ def make_loader(table, settings, is_training):
              pin_memory speeds up copying from normal memory to the GPU.
     """
     dataset = BreastDataset(table, settings.model == "3d", is_training)
+
+    # With --final_norm, the model compares patients within a batch, so it
+    # crashes on a batch of 1. That happens when dividing the patients into
+    # batches leaves 1 over (593 patients in batches of 8). Skip that leftover.
+    # Patients are reshuffled, so a different one is skipped every epoch.
+    one_patient_left_over = len(table) % settings.batch_size == 1
+    skip_last_batch = is_training and settings.final_norm and one_patient_left_over
     return torch.utils.data.DataLoader(
-        dataset, batch_size=settings.batch_size, shuffle=is_training,
+        dataset, batch_size=settings.batch_size, shuffle=is_training, drop_last=skip_last_batch,
         num_workers=settings.workers, pin_memory=torch.cuda.is_available())
 
 
@@ -422,17 +434,32 @@ class ImageEncoder(nn.Module):
         return average_features(x, image[:, 2:3], self.breast_only_average)
 
 
-def build_classifier():
-    """The last layers: 128 numbers in, 1 number out (before the sigmoid)."""
-    return nn.Sequential(nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 1))
+def build_classifier(final_norm):
+    """
+    Purpose: the last layers: 128 numbers in, 1 number out (before the sigmoid).
+    Input:   final_norm - True adds BatchNorm in front.
+    Output:  nn.Sequential, which runs its layers in order.
+    Concept: nn.BatchNorm1d is from PyTorch. For each of the 128 numbers, it
+             subtracts the average of the patients in the batch and divides by
+             their spread. What all patients share is removed, so what differs
+             between them stands out. When predicting, it uses averages saved
+             during training, so a patient's score does not depend on who else
+             is in the batch.
+    """
+    layers = [nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 1)]
+    if final_norm:
+        # BatchNorm starts at fixed values and uses no random numbers, so every
+        # other layer still gets the same starting weights for the same seed.
+        layers.insert(0, nn.BatchNorm1d(128))
+    return nn.Sequential(*layers)
 
 
 class SliceModel(nn.Module):
     """1, 3, 5, 10 and 15 slices: encode every slice, average, classify."""
-    def __init__(self, breast_only_average):
+    def __init__(self, breast_only_average, final_norm):
         super().__init__()
         self.encoder = ImageEncoder(nn.Conv2d, first_stride=1, breast_only_average=breast_only_average)
-        self.classifier = build_classifier()
+        self.classifier = build_classifier(final_norm)
 
     def forward(self, x):
         batch_size, channels, slice_count, width, height = x.shape
@@ -447,12 +474,12 @@ class SliceModel(nn.Module):
 
 class VolumeModel(nn.Module):
     """3D: encode the whole breast at once, then classify."""
-    def __init__(self, breast_only_average):
+    def __init__(self, breast_only_average, final_norm):
         super().__init__()
         # first_stride=2 halves the volume right away. Without it, the model
         # needs roughly 8 times more GPU memory.
         self.encoder = ImageEncoder(nn.Conv3d, first_stride=2, breast_only_average=breast_only_average)
-        self.classifier = build_classifier()
+        self.classifier = build_classifier(final_norm)
 
     def forward(self, x):
         return self.classifier(self.encoder(x)).squeeze(1)
@@ -461,8 +488,8 @@ class VolumeModel(nn.Module):
 def build_model(settings):
     """Choose the model class from the model name."""
     if settings.model == "3d":
-        return VolumeModel(settings.breast_only_average)
-    return SliceModel(settings.breast_only_average)
+        return VolumeModel(settings.breast_only_average, settings.final_norm)
+    return SliceModel(settings.breast_only_average, settings.final_norm)
 
 
 # =============================================================================
@@ -696,6 +723,8 @@ def main():
     parser.add_argument("--output_folder", required=True)
     parser.add_argument("--folds", default="1,2,3,4,5")
     parser.add_argument("--breast_only_average", action="store_true")
+    parser.add_argument("--final_norm", action="store_true",
+                        help="compare patients within a batch (BatchNorm) before the classifier")
     parser.add_argument("--workers", type=int, default=8)
     settings = parser.parse_args()
 
@@ -721,6 +750,10 @@ def main():
         "blur_chance": BLUR_CHANCE, "blur_range": list(BLUR_RANGE), "precision": "bf16",
         "left_breasts_mirrored": True,
     })
+    # Runs made before --final_norm existed do not list it. Leave it out when it
+    # is off, so those runs can still be resumed.
+    if not settings.final_norm:
+        del all_settings["final_norm"]
     settings_file = output_folder / "settings.json"
     if settings_file.exists() and json.loads(settings_file.read_text()) != all_settings:
         raise SystemExit(f"{output_folder} already holds a run with different settings. Use another folder.")

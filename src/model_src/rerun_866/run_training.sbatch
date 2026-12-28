@@ -24,6 +24,7 @@
 # Optional extras go in --export. RUN_NAME keeps a test out of the real folder:
 #   sbatch --export=ALL,LEARNING_RATE=1e-4,FOLDS=1,RUN_NAME=3d_lr1e-4 run_training.sbatch 3d 1 12v34
 #   sbatch --export=ALL,BREAST_ONLY=yes,RUN_NAME=5slice_breast_only run_training.sbatch 5slice 1 12v34
+#   sbatch --export=ALL,BREAST_ONLY=yes,FINAL_NORM=yes,RUN_NAME=5slice_breast_only_norm run_training.sbatch 5slice 1 12v34
 
 set -euo pipefail
 
@@ -57,8 +58,12 @@ EXTRA_OPTION=""
 if [[ "${BREAST_ONLY:-no}" == "yes" ]]; then
     EXTRA_OPTION="--breast_only_average"
 fi
+# BatchNorm in front of the classifier, so patients are compared to each other.
+if [[ "${FINAL_NORM:-no}" == "yes" ]]; then
+    EXTRA_OPTION="$EXTRA_OPTION --final_norm"
+fi
 
-echo "$MODEL | seed $SEED | $TASK | batch $BATCH_SIZE | learning rate $LEARNING_RATE | folds $FOLDS"
+echo "$MODEL | seed $SEED | $TASK | batch $BATCH_SIZE | learning rate $LEARNING_RATE | folds $FOLDS | extras:${EXTRA_OPTION:- none}"
 echo "Saving to $OUTPUT_FOLDER"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
