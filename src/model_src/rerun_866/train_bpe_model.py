@@ -184,10 +184,10 @@ BLUR_CHANCE = 0.05
 BLUR_RANGE = (0.3, 0.7)
 
 # Used instead with --strong_augment, to make patients harder to memorize.
-# Typical Duke breasts range from about half to twice the median brightness, so
-# the brightness range copies that. I-SPY2 was not used to choose these numbers.
+# Brightness stops at 1.4x because values above 1 are cut off. Post is brighter
+# than pre, so going higher would shrink the enhancement in the brightest tissue.
 STRONG_AUGMENT_CHANCE = 0.8
-STRONG_SCALE_RANGE = (0.5, 2.0)
+STRONG_SCALE_RANGE = (0.7, 1.4)
 MAX_SHIFT_PIXELS = 10
 MAX_ROTATION_DEGREES = 10
 ZOOM_RANGE = (0.9, 1.1)
@@ -376,7 +376,7 @@ def augment_brightness(image, is_volume, strong):
     noise_size = NOISE_SIZE
     # uniform_() fills a tensor with a random number from the given range.
     if strong:
-        # Pick on a log scale, so halving and doubling are equally likely.
+        # Pick on a log scale, so darker and brighter are equally likely.
         scale = float(np.exp(torch.empty(1).uniform_(*np.log(STRONG_SCALE_RANGE)).item()))
         # Darker images get less noise, or it would bury the enhancement.
         noise_size = NOISE_SIZE * min(scale, 1)
