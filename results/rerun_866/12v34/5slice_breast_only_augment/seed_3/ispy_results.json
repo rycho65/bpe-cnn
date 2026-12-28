@@ -1,0 +1,15 @@
+{
+  "auroc": 0.6765755053507729,
+  "auprc": 0.6455729472108966,
+  "sensitivity": 0.29310344827586204,
+  "specificity": 0.9310344827586207,
+  "f1": 0.41975308641975306,
+  "cutoff": 0.4616080939769745,
+  "patients": 145,
+  "high_bpe_patients": 58,
+  "auroc_95_interval": [
+    0.5819853470227929,
+    0.761563418895762
+  ],
+  "prediction_seconds_per_patient_all_5_models": 0.03355084945415628
+}

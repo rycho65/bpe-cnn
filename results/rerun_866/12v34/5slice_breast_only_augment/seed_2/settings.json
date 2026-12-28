@@ -1,0 +1,42 @@
+{
+  "model": "5slice",
+  "task": "12v34",
+  "seed": 2,
+  "batch_size": 20,
+  "learning_rate": 0.0003,
+  "data_folder": "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/data/rerun_866",
+  "patient_list": "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/data_csv/rerun_866/patient_list.csv",
+  "output_folder": "/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/results/rerun_866/12v34/5slice_breast_only_augment/seed_2",
+  "breast_only_average": true,
+  "strong_augment": true,
+  "max_epochs": 150,
+  "patience": 50,
+  "picking_group_size": 100,
+  "picking_group_seed": 866,
+  "high_bpe_weight": 2.0,
+  "weight_decay": 0.0001,
+  "gradient_clip": 5.0,
+  "augment_chance": 0.8,
+  "scale_range": [
+    0.7,
+    1.4
+  ],
+  "gamma_range": [
+    0.95,
+    1.05
+  ],
+  "noise_size": 0.01,
+  "blur_chance": 0.05,
+  "blur_range": [
+    0.3,
+    0.7
+  ],
+  "precision": "bf16",
+  "left_breasts_mirrored": true,
+  "max_shift_pixels": 10,
+  "max_rotation_degrees": 10,
+  "zoom_range": [
+    0.9,
+    1.1
+  ]
+}
