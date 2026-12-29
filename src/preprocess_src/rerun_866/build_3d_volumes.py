@@ -25,12 +25,22 @@ Step 3. BUILD, for each patient:
 Step 4. Save a log. If any patient failed, exit with an error, so patients
         can never go missing silently.
 
+OPTIONAL: --ispy_post_phase 2 uses the 2nd scan after contrast as "post" for
+I-SPY2, instead of the 1st. By the trial's protocol, the 2nd scan is the
+official "early" one (120-150 seconds after contrast). Use a new output folder.
+--only_dataset ispy builds I-SPY2 only, because Duke does not change.
+
 FUNCTION DICTIONARY
 ===================
 resample_to_1mm(image, reference_image, interpolation_order)
     Purpose: put a scan on a grid where every voxel is 1 x 1 x 1 mm.
     Input:   two nibabel images; order 1 (blend) or 0 (nearest, for masks).
     Output:  3D float32 array.
+
+load_later_phase(patient_folder, pre_image, first_post_image, phase)
+    Purpose: get a later I-SPY2 scan out of image.nii.gz, which holds them all.
+    Input:   patient folder; the pre and 1st post scans; phase number.
+    Output:  nibabel image. Raises an error if the phases are not as expected.
 
 find_breast_to_analyze(mask_volume, tumor_side)
     Purpose: keep only the breast opposite the tumor.
@@ -61,7 +71,7 @@ load_breast_mask(patient)
 measure_one_patient(patient)
     Output:  dictionary with the breast size, or an error message.
 
-build_one_patient(patient, target_depth, output_folder)
+build_one_patient(patient, target_depth, output_folder, ispy_post_phase)
     Output:  dictionary for the log.
     Side effect: writes <patient>_3d.npy.
 
@@ -214,6 +224,39 @@ def resample_to_1mm(image, reference_image, interpolation_order):
     return resampled_image.get_fdata(dtype=np.float32)
 
 
+def load_later_phase(patient_folder, pre_image, first_post_image, phase):
+    """
+    Purpose: get a later I-SPY2 scan out of image.nii.gz.
+    Inputs:  patient_folder; pre_image and first_post_image - the scans in
+             pre_contrast.nii.gz and post_contrast_1.nii.gz;
+             phase - 2 means the 2nd scan after contrast.
+    Output:  nibabel image of that phase.
+    How:     image.nii.gz has shape (X, Y, Z, phases). Phase 0 is pre and phase
+             1 is the 1st post. Check both against the separate files first, so
+             a patient stored in another order stops with an error.
+    """
+    all_phases = nib.load(patient_folder / "image.nii.gz")
+    if len(all_phases.shape) != 4 or all_phases.shape[3] <= phase:
+        raise ValueError(f"image.nii.gz has shape {all_phases.shape}, so there is no phase {phase}")
+    if all_phases.shape[:3] != pre_image.shape:
+        raise ValueError(f"image.nii.gz is {all_phases.shape[:3]} but pre is {pre_image.shape}")
+
+    # dataobj is from nibabel. Slicing it reads only the phases asked for.
+    # One read is faster than three, because a .gz file must be unzipped from
+    # the start every time.
+    volumes = np.asarray(all_phases.dataobj[..., :phase + 1], dtype=np.float32)
+
+    # np.allclose() is True when every voxel matches, apart from rounding.
+    if not np.allclose(volumes[..., 0], pre_image.get_fdata(dtype=np.float32)):
+        raise ValueError("Phase 0 of image.nii.gz is not the same as pre_contrast.nii.gz")
+    if not np.allclose(volumes[..., 1], first_post_image.get_fdata(dtype=np.float32)):
+        raise ValueError("Phase 1 of image.nii.gz is not the same as post_contrast_1.nii.gz")
+
+    # Reuse the 1st post scan's affine (its position in mm), so the brightness
+    # values are the only thing that changes compared with phase 1.
+    return nib.Nifti1Image(volumes[..., phase], first_post_image.affine)
+
+
 def find_breast_to_analyze(mask_volume, tumor_side):
     """
     Purpose: keep only the breast opposite the tumor.
@@ -348,11 +391,12 @@ def measure_one_patient(patient):
     return row
 
 
-def build_one_patient(patient, target_depth, output_folder):
+def build_one_patient(patient, target_depth, output_folder, ispy_post_phase):
     """
     Purpose: make and save the finished 3D file for one patient.
     Inputs:  patient; target_depth - Z size shared by every file;
-             output_folder - where the .npy goes.
+             output_folder - where the .npy goes;
+             ispy_post_phase - which scan after contrast to use for I-SPY2.
     Output:  dictionary for the log.
     How:     steps a-g from the File Description.
     """
@@ -370,6 +414,10 @@ def build_one_patient(patient, target_depth, output_folder):
         patient_folder = Path(files.folder) / patient.patient_id
         pre_image = nib.load(patient_folder / files.pre_name)
         post_image = nib.load(patient_folder / files.post_name)
+        if patient.dataset == "ispy":
+            if ispy_post_phase > 1:
+                post_image = load_later_phase(patient_folder, pre_image, post_image, ispy_post_phase)
+            row["ispy_post_phase"] = ispy_post_phase
         row["original_spacing_mm"] = str([round(float(mm), 4) for mm in voxel_sizes(pre_image.affine)])
 
         # a. Make every voxel 1 x 1 x 1 mm.
@@ -474,7 +522,23 @@ def main():
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--test_patients", type=int, default=0,
                         help="Only run the first N patients of each dataset (0 = everyone)")
+    parser.add_argument("--ispy_post_phase", type=int, default=1, choices=[1, 2],
+                        help="Which scan after contrast to use as post for I-SPY2")
+    parser.add_argument("--only_dataset", choices=["duke", "ispy"],
+                        help="Only build this dataset (default: both)")
     arguments = parser.parse_args()
+
+    # Never mix phases: stop if this folder was already built with another one.
+    # Logs made before this option existed have no such column, and used phase 1.
+    old_log_path = Path(arguments.output_folder) / "build_log.csv"
+    if old_log_path.exists():
+        old_log = pd.read_csv(old_log_path)
+        old_phases = {1}
+        if "ispy_post_phase" in old_log:
+            # dropna() skips Duke rows, which have no I-SPY2 phase.
+            old_phases = set(old_log["ispy_post_phase"].dropna().astype(int))
+        if old_phases and old_phases != {arguments.ispy_post_phase}:
+            sys.exit(f"{arguments.output_folder} already holds I-SPY2 phase {old_phases}. Use another folder.")
 
     # Step 1. Read the patient list.
     patient_table = pd.read_csv(arguments.patient_list)
@@ -491,6 +555,8 @@ def main():
         (output_folder / dataset).mkdir(parents=True, exist_ok=True)
 
     # Step 2. Measure every breast. The deepest one sets the shared depth.
+    # Both datasets are measured even with --only_dataset, so the depth stays
+    # the same as in the full build.
     sizes = pd.DataFrame(run_in_parallel(
         measure_one_patient, [(patient,) for patient in patients], arguments.workers, "Measure"))
     sizes.sort_values(["dataset", "patient_id"]).to_csv(output_folder / "breast_sizes.csv", index=False)
@@ -500,7 +566,11 @@ def main():
     print(f"Every file will be (3, {IMAGE_SIZE}, {IMAGE_SIZE}, {target_depth})", flush=True)
 
     # Step 3. Build and save every patient.
-    build_arguments = [(patient, target_depth, str(output_folder)) for patient in patients]
+    build_arguments = [
+        (patient, target_depth, str(output_folder), arguments.ispy_post_phase)
+        for patient in patients
+        if arguments.only_dataset in (None, patient.dataset)
+    ]
     log = pd.DataFrame(run_in_parallel(build_one_patient, build_arguments, arguments.workers, "Build"))
 
     # Step 4. Save the log, then make sure nobody is missing.

@@ -103,10 +103,14 @@ def main():
     parser.add_argument("--patient_list", required=True)
     parser.add_argument("--data_folder", required=True, help="output folder of the preprocessing job")
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--only_dataset", choices=["duke", "ispy"],
+                        help="Only use this dataset (default: both)")
     arguments = parser.parse_args()
 
     # Step 1. Read the patient list.
     patients = pd.read_csv(arguments.patient_list)
+    if arguments.only_dataset:
+        patients = patients[patients["dataset"] == arguments.only_dataset]
 
     # Step 2. ProcessPoolExecutor (Python standard library) measures patients on
     # several CPU cores. map() keeps them in order, and stops the script if any

@@ -35,7 +35,7 @@ cut_one_patient(dataset, patient_id, data_folder)
 write_training_csvs(patient_table, data_folder)
     Purpose: step 5.
     Output:  none.
-    Side effect: writes 24 CSV files.
+    Side effect: writes 24 CSV files (12 with --only_dataset).
 
 main()
     Runs steps 1-5 in order.
@@ -127,6 +127,8 @@ def write_training_csvs(patient_table, data_folder):
         for task_name, lowest_grade in lowest_high_grade.items():
             for dataset in ("duke", "ispy"):
                 patients = patient_table[patient_table["dataset"] == dataset]
+                if patients.empty:
+                    continue  # Left out by --only_dataset, so write no CSV.
                 training_csv = pd.DataFrame({
                     "path_padded": [
                         str(get_file_path(data_folder, model_name, dataset, patient_id))
@@ -151,10 +153,14 @@ def main():
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--test_patients", type=int, default=0,
                         help="Only run the first N patients of each dataset (0 = everyone)")
+    parser.add_argument("--only_dataset", choices=["duke", "ispy"],
+                        help="Only use this dataset (default: both)")
     arguments = parser.parse_args()
 
     # Step 1. Read the patient list.
     patient_table = pd.read_csv(arguments.patient_list)
+    if arguments.only_dataset:
+        patient_table = patient_table[patient_table["dataset"] == arguments.only_dataset]
     if arguments.test_patients > 0:
         patient_table = patient_table.groupby("dataset").head(arguments.test_patients)
 

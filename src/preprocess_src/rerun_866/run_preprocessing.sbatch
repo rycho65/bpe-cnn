@@ -12,6 +12,10 @@
 #
 # Quick test (3 patients per dataset):  sbatch run_preprocessing.sbatch 3
 # Everyone:                             sbatch run_preprocessing.sbatch
+#
+# I-SPY2 only, with the 2nd scan after contrast as "post" (saved in its own folder):
+#   sbatch --export=ALL,ISPY_POST_PHASE=2 run_preprocessing.sbatch 3     (quick test)
+#   sbatch --export=ALL,ISPY_POST_PHASE=2 run_preprocessing.sbatch       (all 145)
 
 # Stop at the first error, so slices are never cut from unfinished 3D files.
 set -euo pipefail
@@ -25,6 +29,15 @@ CODE_FOLDER="$PROJECT_ROOT/src/preprocess_src/rerun_866"
 PATIENT_LIST="$PROJECT_ROOT/data_csv/rerun_866/patient_list.csv"
 # Generated .npy files and training CSVs (gitignored).
 OUTPUT_FOLDER="$PROJECT_ROOT/data/rerun_866"
+
+# Another I-SPY2 phase gets its own folder and skips Duke, which does not change.
+# ${NAME:-1} means: use NAME if it was given in --export, otherwise 1.
+ISPY_POST_PHASE="${ISPY_POST_PHASE:-1}"
+ONLY_DATASET=""
+if [[ "$ISPY_POST_PHASE" != "1" ]]; then
+    OUTPUT_FOLDER="${OUTPUT_FOLDER}_ispy_phase${ISPY_POST_PHASE}"
+    ONLY_DATASET="--only_dataset ispy"
+fi
 
 # First word after the script name, or 0 (everyone) if there is none.
 TEST_PATIENTS="${1:-0}"
@@ -40,10 +53,23 @@ python -u "$CODE_FOLDER/build_3d_volumes.py" \
     --patient_list "$PATIENT_LIST" \
     --output_folder "$OUTPUT_FOLDER" \
     --workers "$SLURM_CPUS_PER_TASK" \
-    --test_patients "$TEST_PATIENTS"
+    --test_patients "$TEST_PATIENTS" \
+    --ispy_post_phase "$ISPY_POST_PHASE" \
+    $ONLY_DATASET
 
 python -u "$CODE_FOLDER/cut_slices_from_3d.py" \
     --patient_list "$PATIENT_LIST" \
     --data_folder "$OUTPUT_FOLDER" \
     --workers "$SLURM_CPUS_PER_TASK" \
-    --test_patients "$TEST_PATIENTS"
+    --test_patients "$TEST_PATIENTS" \
+    $ONLY_DATASET
+
+# For a new phase, print the enhancement summary at the end of the log.
+# A test has too few patients for it.
+if [[ "$ISPY_POST_PHASE" != "1" && "$TEST_PATIENTS" == "0" ]]; then
+    python -u "$CODE_FOLDER/check_signal.py" \
+        --patient_list "$PATIENT_LIST" \
+        --data_folder "$OUTPUT_FOLDER" \
+        --workers "$SLURM_CPUS_PER_TASK" \
+        $ONLY_DATASET
+fi
