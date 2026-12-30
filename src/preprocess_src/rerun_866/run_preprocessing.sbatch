@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=build_866
+#SBATCH --job-name=build_866_ispy2
 #SBATCH --output=/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/logs/%x_%j.out
 #SBATCH --error=/gs/gsfs0/shared-lab/duong-lab/BPE_CNN/final/BPE-proj-root/logs/%x_%j.err
 #SBATCH --partition=normal
