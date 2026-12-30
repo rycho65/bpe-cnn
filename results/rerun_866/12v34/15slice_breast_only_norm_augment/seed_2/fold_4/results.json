@@ -1,0 +1,17 @@
+{
+  "fold": 4,
+  "auroc": 0.8723404255319149,
+  "auprc": 0.7492300905559889,
+  "sensitivity": 0.7872340425531915,
+  "specificity": 0.8503937007874016,
+  "f1": 0.7184466019417476,
+  "cutoff": 0.8397339582443237,
+  "patients": 174,
+  "high_bpe_patients": 47,
+  "picking_auroc": 0.8244545915778793,
+  "best_epoch": 40,
+  "epochs_run": 90,
+  "seconds_to_best_epoch": 649.1757779121399,
+  "total_training_seconds": 1454.5471832752228,
+  "peak_gpu_memory_gb": 36.542030848
+}
